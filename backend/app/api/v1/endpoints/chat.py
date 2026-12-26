@@ -159,7 +159,11 @@ async def query_chatbot(
         tokens_used = None
         
         with otel_span("llm_generation", {"model": settings.DEEPSEEK_MODEL}):
-            if deepseek_client:
+            if not reranked_chunks:
+                # The prompt requires this exact response when retrieval is empty.
+                answer = "I am sorry, but I do not have enough information in my documentation to answer that question."
+                tokens_used = 0
+            elif deepseek_client:
                 try:
                     # Query DeepSeek-Chat completions API
                     response = deepseek_client.chat.completions.create(
@@ -179,23 +183,18 @@ async def query_chatbot(
             else:
                 # Graceful fallback mock response for offline/keyless testing
                 logger.warning("DEEPSEEK_API_KEY not configured. Generating mock response.")
-                time.sleep(0.5)  # Simulate API latency
-                if reranked_chunks:
-                    sources_list = ", ".join(list(set([c['metadata'].get('filename', 'Unknown') for c in reranked_chunks])))
-                    answer = (
-                        f"[Mock Mode] Based on the context provided, here is an answer to your query: '{query}'.\n\n"
-                        f"Summary of retrieved details: \"{reranked_chunks[0]['text'][:300]}...\"\n\n"
-                        f"Sources used: {sources_list}"
-                    )
-                else:
-                    answer = "I am sorry, but I do not have enough information in my documentation to answer that question."
-                
+                sources_list = ", ".join(sorted({c['metadata'].get('filename', 'Unknown') for c in reranked_chunks}))
+                answer = (
+                    f"[Mock Mode] Based on the context provided, here is an answer to your query: '{query}'.\n\n"
+                    f"Summary of retrieved details: \"{reranked_chunks[0]['text'][:300]}\"\n\n"
+                    f"Sources used: {sources_list}"
+                )
                 tokens_used = 100
 
         latency_ms = int((time.time() - start_time) * 1000)
 
         # Log to Langfuse if enabled
-        if lf_trace:
+        if lf_trace and reranked_chunks:
             try:
                 lf_trace.generation(
                     name="deepseek_generation",

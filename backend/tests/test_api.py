@@ -124,3 +124,38 @@ async def test_chat_query(mock_deepseek, mock_rerank, mock_hybrid, client: Async
     assert "Acme config parameter X is 42." in res_data["answer"]
     assert len(res_data["citations"]) == 1
     assert res_data["citations"][0]["filename"] == "config.md"
+
+
+@pytest.mark.asyncio
+async def test_empty_context_skips_generation_and_persists_reply(db) -> None:
+    """A configured provider must not be called without documentation."""
+    from sqlalchemy import select
+    from app.api.v1.endpoints import chat
+    from app.models.models import Conversation, Message, Organization
+    from app.schemas.chat import QueryRequest
+
+    org = Organization(name="Empty docs", api_key="empty-docs-test")
+    db.add(org)
+    await db.flush()
+    with (
+        patch.object(chat.vector_db, "hybrid_search", return_value=[]),
+        patch.object(chat, "deepseek_client") as provider,
+        patch.object(chat, "langfuse_client") as traces,
+    ):
+        result = await chat.query_chatbot(QueryRequest(query="Any docs?"), db, org.id)
+        provider.chat.completions.create.assert_not_called()
+        traces.trace.return_value.generation.assert_not_called()
+
+    assert "do not have enough information" in result.answer
+    assert "not highly confident" in result.answer
+    assert result.confidence_score == 0
+    assert result.citations == []
+    messages = (await db.scalars(
+        select(Message).join(Conversation).where(
+            Conversation.organization_id == org.id,
+            Conversation.id == result.conversation_id,
+        ).order_by(Message.id)
+    )).all()
+    assert [m.role for m in messages] == ["user", "assistant"]
+    assert messages[1].content == result.answer
+    assert messages[1].tokens_used == 0
