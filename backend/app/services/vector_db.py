@@ -14,6 +14,9 @@ from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
+# Keep transient embedding arrays bounded without splitting the Qdrant write.
+EMBEDDING_BATCH_SIZE = 64
+
 
 class QdrantManager:
     """Manages Qdrant client connection, collection initialization, and hybrid search queries."""
@@ -81,17 +84,15 @@ class QdrantManager:
     def embed_texts(self, texts: List[str]) -> Tuple[List[List[float]], List[models.SparseVector]]:
         """Generates dense and sparse embeddings for a list of texts"""
         # Generate dense embeddings
-        dense_embs = list(self.dense_model.embed(texts))
-        dense_vectors = [emb.tolist() for emb in dense_embs]
+        dense_vectors = [emb.tolist() for emb in self.dense_model.embed(texts)]
 
         # Generate sparse embeddings
-        sparse_embs = list(self.sparse_model.embed(texts))
         sparse_vectors = [
             models.SparseVector(
                 indices=emb.indices.tolist(),
                 values=emb.values.tolist(),
             )
-            for emb in sparse_embs
+            for emb in self.sparse_model.embed(texts)
         ]
 
         return dense_vectors, sparse_vectors
@@ -111,36 +112,27 @@ class QdrantManager:
         # Step 2: Auto-create the collection (with correct schemas) if it does not exist
         self.create_organization_collection(organization_id)
 
-        # Step 3: Extract texts and generate the dense and sparse embeddings
-        texts = [chunk["text"] for chunk in chunks]
-        dense_vectors, sparse_vectors = self.embed_texts(texts)
-
-        # Step 4: Build Qdrant PointStruct objects for batch upload
+        # Keep original document offsets across batches. If an embedding fails,
+        # no points from this document have been sent to Qdrant yet.
         points = []
-        for i, chunk in enumerate(chunks):
-            # Generate a stable positive 64-bit integer ID for the vector point
-            point_id = hash(f"{document_id}_{i}")
-            point_id = abs(point_id) % (2**63 - 1)
-
-            # Store the text body and original file metadata directly inside the vector payload
-            payload = {
-                "document_id": document_id,
-                "text": chunk["text"],
-                "metadata": chunk.get("metadata", {}),
-            }
-
-            points.append(
-                models.PointStruct(
-                    id=point_id,
-                    vector={
-                        "dense": dense_vectors[i],
-                        "sparse": sparse_vectors[i],
-                    },
-                    payload=payload,
+        for start in range(0, len(chunks), EMBEDDING_BATCH_SIZE):
+            batch = chunks[start:start + EMBEDDING_BATCH_SIZE]
+            dense, sparse = self.embed_texts([chunk["text"] for chunk in batch])
+            for offset, chunk in enumerate(batch):
+                point_id = abs(hash(f"{document_id}_{start + offset}")) % (2**63 - 1)
+                points.append(
+                    models.PointStruct(
+                        id=point_id,
+                        vector={"dense": dense[offset], "sparse": sparse[offset]},
+                        payload={
+                            "document_id": document_id,
+                            "text": chunk["text"],
+                            "metadata": chunk.get("metadata", {}),
+                        },
+                    )
                 )
-            )
 
-        # Step 5: Upload all points to the isolated Qdrant collection in a single batch
+        # Keep a single write to the isolated collection.
         logger.info(f"Upserting {len(points)} chunks to collection {collection_name}")
         self.client.upsert(
             collection_name=collection_name,
